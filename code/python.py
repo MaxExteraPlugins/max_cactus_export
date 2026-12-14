@@ -1,0 +1,1419 @@
+# -*- coding: utf-8 -*-
+import os
+import sys
+import time
+import json
+import zlib
+import base64
+import re
+import ast
+import zipfile
+import io
+import threading
+import traceback
+import weakref
+
+from base_plugin import BasePlugin, MethodHook, HookResult, HookStrategy, MenuItemData, MenuItemType
+from client_utils import send_document, run_on_queue, get_last_fragment
+from file_utils import get_plugins_dir
+from hook_utils import find_class
+from android_utils import run_on_ui_thread
+from ui.bulletin import BulletinHelper
+from ui.settings import Header, Input, Switch, Divider
+
+from java import dynamic_proxy, jclass
+from java.io import File as JavaFile
+from java.util import Locale
+from org.telegram.messenger import ApplicationLoader, NotificationCenter, Utilities, UserConfig, FileLoader
+
+try:
+    import plugin_settings as engine_settings
+except ImportError:
+    engine_settings = None
+
+try:
+    from com.exteragram.messenger.plugins import PluginsController
+except ImportError:
+    PluginsController = None
+
+__id__ = "max_cactus_export"
+__name__ = "Max Cactus Export"
+__description__ = (
+    "Original: @chillden4ik, @oodze. Credits: @Playerqwe, @ArThirtyFour\n"
+    "I've made an (almost) exact clone of the plugin export/import from cactuslib, "
+    "but only for the new versions of ExteraGram. I've credited everyone I've plagiarized from in the authors section ✅. "
+    "AFTER INSTALLATION, BE SURE TO RESTART EXTERAGRAM☝️☝️☝️"
+)
+__author__ = "@itNotMax - @MaxExteraPlugins"
+__version__ = "3.0.0"
+__icon__ = "exteraPlugins/1"
+__min_version__ = "12.10.6"
+__app_version__ = ">=12.10.6"
+
+ENTRY_CLASS = "com.exteraplugins.max_cactus_export.Main"
+DEX_BEGIN = "__DEX_BEGIN__"
+DEX_END = "__DEX_END__"
+
+FileClass = JavaFile
+
+
+def _safe_join(base_dir, rel_name):
+    base_real = os.path.realpath(base_dir)
+    clean_name = os.path.basename(str(rel_name or "").replace("\\", "/"))
+    if not clean_name or clean_name in (".", ".."):
+        return None
+    target = os.path.realpath(os.path.join(base_real, clean_name))
+    if not (target == base_real or target.startswith(base_real + os.sep)):
+        return None
+    return target
+
+
+def _safe_extract_zip(zf, dest_dir):
+    dest_real = os.path.realpath(dest_dir)
+    for member in zf.infolist():
+        if member.is_dir():
+            continue
+        norm = os.path.normpath(member.filename.replace("\\", "/")).lstrip("/\\")
+        if not norm or norm.startswith("..") or os.path.isabs(norm):
+            continue
+        out_path = os.path.realpath(os.path.join(dest_real, norm))
+        if not out_path.startswith(dest_real + os.sep):
+            continue
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with zf.open(member, "r") as src_f, open(out_path, "wb") as dst_f:
+            dst_f.write(src_f.read())
+
+
+def get_private_field(obj, field_name):
+    try:
+        field = obj.getClass().getDeclaredField(field_name)
+        field.setAccessible(True)
+        return field.get(obj)
+    except Exception:
+        try:
+            field = obj.getClass().getSuperclass().getDeclaredField(field_name)
+            field.setAccessible(True)
+            return field.get(obj)
+        except Exception:
+            return None
+
+
+def _parse_yaml_simple(text):
+    result = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip()
+        val = val.strip().strip("'\"")
+        if key:
+            result[key] = val
+    return result
+
+
+def _zip_folder_to_bytes(folder_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for root, dirs, files in os.walk(folder_path):
+            for fn in files:
+                if fn.endswith((".pyc", ".DS_Store")) or fn.startswith(".temp"):
+                    continue
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, folder_path)
+                zf.write(full, rel)
+    return buf.getvalue()
+
+
+def _read_elyx_dir_metadata(dir_path):
+    meta = {}
+    base_id = os.path.basename(dir_path)
+    meta_path = None
+
+    for rname in ("refmap.yml", "refmap.yaml", "refmap.json"):
+        rp = os.path.join(dir_path, rname)
+        if os.path.exists(rp):
+            try:
+                with open(rp, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+                rdata = _parse_yaml_simple(content) if not rname.endswith(".json") else json.loads(content)
+                meta_rel = rdata.get("metainfo", "")
+                if meta_rel:
+                    cand = os.path.join(dir_path, meta_rel)
+                    if os.path.exists(cand):
+                        meta_path = cand
+            except Exception:
+                pass
+            break
+
+    if not meta_path:
+        for c in ("metainfo.yml", "metainfo.yaml", "meta.yml", "meta.yaml", "metainfo.json", "meta.json"):
+            cand = os.path.join(dir_path, c)
+            if os.path.exists(cand):
+                meta_path = cand
+                break
+        if not meta_path:
+            sub = os.path.join(dir_path, base_id)
+            if os.path.isdir(sub):
+                for c in ("meta.yml", "metainfo.yml"):
+                    cand = os.path.join(sub, c)
+                    if os.path.exists(cand):
+                        meta_path = cand
+                        break
+
+    if meta_path and os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+            m = _parse_yaml_simple(content) if not meta_path.endswith(".json") else json.loads(content)
+            for k in ("id", "name", "version", "icon"):
+                if k in m:
+                    meta[f"__{k}__"] = str(m[k])
+        except Exception:
+            pass
+
+    if not meta.get("__id__"):
+        meta["__id__"] = base_id
+    if not meta.get("__name__"):
+        meta["__name__"] = meta["__id__"]
+    return meta
+
+
+def _read_elyx_zip_metadata(filepath):
+    meta = {}
+    base_id = os.path.splitext(os.path.basename(filepath))[0]
+    try:
+        with zipfile.ZipFile(filepath, "r") as zf:
+            namelist = zf.namelist()
+            meta_path = None
+            for rname in ("refmap.yml", "refmap.yaml", "refmap.json"):
+                if rname in namelist:
+                    raw = zf.read(rname).decode("utf-8", errors="ignore")
+                    rdata = _parse_yaml_simple(raw) if not rname.endswith(".json") else json.loads(raw)
+                    meta_rel = rdata.get("metainfo", "")
+                    if meta_rel and meta_rel in namelist:
+                        meta_path = meta_rel
+                    break
+
+            if not meta_path:
+                for candidate in ("metainfo.yml", "metainfo.yaml", "meta.yml", "meta.yaml", "metainfo.json", "meta.json"):
+                    if candidate in namelist:
+                        meta_path = candidate
+                        break
+
+            if not meta_path:
+                for name in namelist:
+                    if name.endswith(("/metainfo.yml", "/meta.yml")):
+                        meta_path = name
+                        break
+
+            if meta_path and meta_path in namelist:
+                raw = zf.read(meta_path).decode("utf-8", errors="ignore")
+                m = _parse_yaml_simple(raw) if not meta_path.endswith(".json") else json.loads(raw)
+                for k in ("id", "name", "version", "icon"):
+                    if k in m:
+                        meta[f"__{k}__"] = str(m[k])
+    except Exception:
+        pass
+
+    if not meta.get("__id__"):
+        meta["__id__"] = base_id
+    if not meta.get("__name__"):
+        meta["__name__"] = meta["__id__"]
+    return meta
+
+
+def _find_plugin_path(plugins_dir, pid):
+    if not plugins_dir or not os.path.exists(plugins_dir):
+        return None
+
+    direct_cands = [
+        os.path.join(plugins_dir, f"{pid}.plugin"),
+        os.path.join(plugins_dir, f"{pid}.py"),
+        os.path.join(plugins_dir, f"{pid}.elyx"),
+        os.path.join(plugins_dir, f"{pid}.eaf"),
+        os.path.join(plugins_dir, "ElyxPlugins", pid),
+        os.path.join(plugins_dir, "ElyxPlugins", "archives", f"{pid}.eaf"),
+        os.path.join(plugins_dir, "ElyxPlugins", "archives", f"{pid}.elyx"),
+        os.path.join(plugins_dir, pid),
+    ]
+    for c in direct_cands:
+        if os.path.exists(c):
+            return c
+
+    # Case-insensitive search on ElyxPlugins
+    elyx_dir = os.path.join(plugins_dir, "ElyxPlugins")
+    if os.path.isdir(elyx_dir):
+        for name in os.listdir(elyx_dir):
+            if name.lower() == pid.lower():
+                d = os.path.join(elyx_dir, name)
+                if os.path.isdir(d):
+                    return d
+        arch_dir = os.path.join(elyx_dir, "archives")
+        if os.path.isdir(arch_dir):
+            for name in os.listdir(arch_dir):
+                base, ext = os.path.splitext(name)
+                if base.lower() == pid.lower() and ext.lower() in ('.elyx', '.eaf'):
+                    return os.path.join(arch_dir, name)
+
+    # Case-insensitive search on root plugins_dir
+    for name in os.listdir(plugins_dir):
+        base, ext = os.path.splitext(name)
+        if base.lower() == pid.lower():
+            p = os.path.join(plugins_dir, name)
+            if ext.lower() in ('.plugin', '.py', '.elyx', '.eaf') or os.path.isdir(p):
+                return p
+
+    return None
+
+
+if hasattr(sys, "_cactus_Callback"):
+    Callback = sys._cactus_Callback
+else:
+    class Callback(dynamic_proxy(Utilities.Callback)):
+        def __init__(self, fn):
+            super().__init__()
+            self.fn = fn
+
+        def run(self, arg):
+            try:
+                self.fn(arg)
+            except Exception:
+                traceback.print_exc()
+
+    sys._cactus_Callback = Callback
+
+
+class Dex:
+    def __init__(self, ec: str):
+        self.ec = ec
+        self.clazz = None
+        self.loaded = False
+        self.loading = False
+        self._m = {}
+
+    def load(self):
+        if self.loaded or self.loading:
+            return
+        self.loading = True
+        try:
+            if self.clazz is None:
+                ctx = ApplicationLoader.applicationContext
+                if not ctx:
+                    raise RuntimeError("Application context is null")
+                raw = self._read_payload()
+                loader_cls = jclass("dalvik.system.InMemoryDexClassLoader")
+                loader = loader_cls(jclass("java.nio.ByteBuffer").wrap(raw), ctx.getClassLoader())
+                self.clazz = loader.loadClass(self.ec)
+                self._m = {}
+                for m in self.clazz.getDeclaredMethods():
+                    m.setAccessible(True)
+                    name = str(m.getName())
+                    if name not in self._m:
+                        self._m[name] = []
+                    self._m[name].append(m)
+            if "load" in self._m:
+                self._invoke_best("load")
+            self.loaded = True
+            self.loading = False
+        except Exception:
+            self.loading = False
+            traceback.print_exc()
+
+    def unload(self):
+        try:
+            if self.loaded and "unload" in self._m:
+                self._invoke_best("unload")
+        except Exception:
+            traceback.print_exc()
+        self.loaded = False
+
+    def call(self, name: str, *args):
+        try:
+            if not self.loaded:
+                self.load()
+            if self.loaded and name in self._m:
+                return self._invoke_best(name, *args)
+        except Exception:
+            traceback.print_exc()
+        return None
+
+    def _invoke_best(self, name: str, *args):
+        methods = self._m.get(name, [])
+        for m in methods:
+            if len(m.getParameterTypes()) == len(args):
+                try:
+                    return m.invoke(None, *args)
+                except TypeError:
+                    return m.invoke(None, list(args))
+        if methods:
+            try:
+                return methods[0].invoke(None, *args)
+            except TypeError:
+                return methods[0].invoke(None, list(args))
+        return None
+
+    def _read_payload(self) -> bytes:
+        _dex_b64 = globals().get("_DEX_PAYLOAD")
+        if _dex_b64:
+            import base64, zlib
+            return zlib.decompress(base64.b64decode(_dex_b64))
+        with open(__file__, "r", encoding="utf-8") as f:
+            t = f.read()
+        if "# " + DEX_BEGIN not in t or "# " + DEX_END not in t:
+            raise RuntimeError("DEX markers missing in plugin file")
+        b = t.split("# " + DEX_BEGIN, 1)[1].split("# " + DEX_END, 1)[0]
+        p = "".join(l.strip()[1:].strip() for l in b.splitlines() if l.strip().startswith("#"))
+        if not p:
+            raise RuntimeError("DEX payload empty")
+        return zlib.decompress(base64.b64decode(p))
+
+
+class OpenForViewHook(MethodHook):
+    def __init__(self, plugin):
+        super().__init__()
+        self._plugin_ref = weakref.ref(plugin)
+
+    def before_hooked_method(self, param):
+        try:
+            plugin = self._plugin_ref()
+            if not plugin:
+                return
+            args = param.args
+            if not args or len(args) == 0:
+                return
+            arg0 = args[0]
+            if not arg0:
+                return
+
+            # 1. Check if arg0 is java.io.File
+            if hasattr(arg0, "getAbsolutePath") and hasattr(arg0, "getName"):
+                fn = str(arg0.getName() or "")
+                if fn.endswith(".cactusexport"):
+                    param.setResult(True)
+                    path = str(arg0.getAbsolutePath())
+                    run_on_ui_thread(lambda: plugin.open_import_ui(path))
+                    return
+
+            # 2. Check if arg0 is MessageObject
+            fn = ""
+            if hasattr(arg0, "getDocumentName"):
+                fn = str(arg0.getDocumentName() or "")
+            if not fn and hasattr(arg0, "getFileName"):
+                fn = str(arg0.getFileName() or "")
+
+            if fn and fn.endswith(".cactusexport"):
+                param.setResult(True)
+                run_on_ui_thread(lambda: plugin._handle_backup_message(arg0))
+                return
+        except Exception:
+            traceback.print_exc()
+
+
+class MaxCactusExport(BasePlugin):
+    STRINGS = {
+        "en": {
+            "import_alert_title": "Import Plugins",
+            "import_info": "The file contains plugins with saved settings and data.",
+            "import_warning": "Warning: Existing plugin settings or data may be overwritten.",
+            "import_progress": "Importing {}...",
+            "import_done": "Successfully imported {} plugins!",
+            "import": "Import",
+            "export_alert_title": "Export Plugins",
+            "export_info": "Creates a backup archive of selected plugins with settings and data.",
+            "export_warning": "Warning: Plugin settings and files may contain private tokens or history.",
+            "export2": "Export",
+            "export_progress": "Loaded {} plugins for export",
+            "export_done": "Exported successfully!",
+            "cancel": "Cancel",
+            "include_settings": "Plugin settings",
+            "export_settings_sub": "Export saved plugin configuration",
+            "import_settings_sub": "Restore plugin configuration from backup",
+            "include_plugin_data": "Plugin data and memory",
+            "include_plugin_data_sub": "Databases, cache, music stats, and saved files",
+            "import_data_sub": "Restore databases, music stats, and saved files",
+            "export_error": "Export failed: {}",
+            "import_error": "Import failed: {}",
+            "cat_control": "General",
+            "cmd_menu": "Menu Command",
+            "cat_state": "State on Import",
+            "restore_state": "Same as export",
+            "restore_state_sub": "Keep the exact same ON/OFF state as during export.",
+            "force_enable": "Force Enable",
+            "force_enable_sub_on": "Plugins will be forcefully enabled upon import.",
+            "force_enable_sub_off": "Plugins will be added but remain disabled.",
+            "not_imported": "Nothing was imported.",
+            "error_empty": "Error: Backup file is empty",
+            "restart_needed": "Please restart exteraGram!",
+            "loading_meta": "Loading plugin list...",
+            "menu_item_title": "Export Plugins",
+            "downloading_file": "Downloading file...",
+            "select_all": "Select All",
+            "deselect_all": "Deselect All"
+        },
+        "ru": {
+            "import_alert_title": "Импорт плагинов",
+            "import_info": "В файле находятся плагины с сохраненными настройками и данными.",
+            "import_warning": "Внимание: Существующие данные и настройки могут быть перезаписаны.",
+            "import_progress": "Импортировано {}",
+            "import_done": "Успешно импортировано {} плагинов!",
+            "import": "Импорт",
+            "export_alert_title": "Экспорт плагинов",
+            "export_info": "Создаёт файл с текущими версиями плагинов, настройками и данными.",
+            "export_warning": "Внимание: Настройки и базы данных могут содержать личную информацию или токены.",
+            "export2": "Экспорт",
+            "export_progress": "Загружено для экспорта: {}",
+            "export_done": "Успешно экспортировано!",
+            "cancel": "Отмена",
+            "include_settings": "Настройки плагинов",
+            "export_settings_sub": "Сохранить конфигурацию плагинов",
+            "import_settings_sub": "Применить настройки плагинов из архива",
+            "include_plugin_data": "Информация и данные плагинов",
+            "include_plugin_data_sub": "Базы данных, статистика музыки, кэш и файлы памяти",
+            "import_data_sub": "Восстановить базы данных, статистику музыки и файлы",
+            "export_error": "Ошибка экспорта: {}",
+            "import_error": "Ошибка импорта: {}",
+            "cat_control": "Основные",
+            "cmd_menu": "Команда для меню",
+            "cat_state": "Состояние при импорте",
+            "restore_state": "Как при экспорте",
+            "restore_state_sub": "Оставить то же состояние (ВКЛ/ВЫКЛ), что и при экспорте.",
+            "force_enable": "Принудительное включение",
+            "force_enable_sub_on": "Плагины будут принудительно включены при импорте.",
+            "force_enable_sub_off": "Плагины будут добавлены в выключенном состоянии.",
+            "not_imported": "Ничего не было импортировано.",
+            "error_empty": "Ошибка: Дамп пуст",
+            "restart_needed": "Требуется перезапуск приложения!",
+            "loading_meta": "Загрузка списка плагинов...",
+            "menu_item_title": "Экспорт плагинов",
+            "downloading_file": "Загрузка файла...",
+            "select_all": "Выбрать все",
+            "deselect_all": "Снять все"
+        }
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.dex = Dex(ENTRY_CLASS)
+        self.installed_plugins_cache = {}
+        self.metadata_loading = False
+        self._unhooks = []
+
+    def on_plugin_load(self):
+        self.dex.load()
+        self.add_on_send_message_hook()
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                item_id="dumper_open_menu",
+                icon="msg_filled_data_sent",
+                text=self._get_string_by_key("menu_item_title"),
+                on_click=lambda _: self._manual_dump(None)
+            )
+        )
+
+        self._install_open_hook()
+        threading.Thread(target=self._scan_all_installed_plugins, daemon=True).start()
+
+    def _install_open_hook(self):
+        try:
+            from java.lang import Class
+            AU_cls = find_class("org.telegram.messenger.AndroidUtilities")
+            if not AU_cls:
+                AU_cls = Class.forName("org.telegram.messenger.AndroidUtilities")
+
+            if AU_cls:
+                for m in AU_cls.getDeclaredMethods():
+                    if str(m.getName()) == "openForView":
+                        m.setAccessible(True)
+                        try:
+                            u = self.hook_method(m, OpenForViewHook(self))
+                            if u:
+                                self._unhooks.append(u)
+                        except Exception:
+                            pass
+        except Exception:
+            traceback.print_exc()
+
+    def _handle_backup_message(self, message):
+        try:
+            file_path = None
+            try:
+                ChatUtils = find_class("com.exteragram.messenger.utils.chats.ChatUtils")
+                if ChatUtils:
+                    p = ChatUtils.getInstance().getPathToMessage(message)
+                    if p and os.path.exists(str(p)):
+                        file_path = str(p)
+            except Exception:
+                pass
+
+            if not file_path:
+                try:
+                    if hasattr(message, "messageOwner") and message.messageOwner:
+                        media = message.messageOwner.media
+                        doc = media.document if media else None
+                        if doc and hasattr(doc, "localPath") and doc.localPath and os.path.exists(str(doc.localPath)):
+                            file_path = str(doc.localPath)
+                except Exception:
+                    pass
+
+            doc = message.getDocument() if hasattr(message, "getDocument") else None
+            acc = int(UserConfig.selectedAccount)
+
+            if not file_path and doc:
+                try:
+                    fl = FileLoader.getInstance(acc)
+                    f = fl.getPathToAttach(doc, True)
+                    if f and f.exists():
+                        file_path = str(f.getAbsolutePath())
+                    else:
+                        f = fl.getPathToAttach(doc, False)
+                        if f and f.exists():
+                            file_path = str(f.getAbsolutePath())
+                        else:
+                            f = fl.getPathToMessage(message.messageOwner)
+                            if f and f.exists():
+                                file_path = str(f.getAbsolutePath())
+                except Exception:
+                    pass
+
+            if file_path and os.path.exists(file_path):
+                self.open_import_ui(file_path)
+            else:
+                if doc:
+                    FileLoader.getInstance(acc).loadFile(doc, message, 1, 0)
+                    BulletinHelper.show_info(self._get_string_by_key("downloading_file"))
+                else:
+                    BulletinHelper.show_error("Could not find file path")
+        except Exception as e:
+            traceback.print_exc()
+            BulletinHelper.show_error(f"Error opening file: {e}")
+
+    def on_plugin_unload(self):
+        self.remove_menu_item("dumper_open_menu")
+        for u in self._unhooks:
+            try:
+                self.unhook_method(u)
+            except Exception:
+                pass
+        self._unhooks = []
+        self.dex.unload()
+
+    def has_settings(self):
+        return True
+
+    def create_settings(self):
+        settings = [
+            Header(self._get_string_by_key("cat_control")),
+            Input(key="trigger_command", text=self._get_string_by_key("cmd_menu"), default=".sexport"),
+            Divider(),
+            Header(self._get_string_by_key("cat_state"))
+        ]
+
+        restore_mode = self.get_setting("restore_state_mode", True)
+
+        settings.append(Switch(
+            key="restore_state_mode",
+            text=self._get_string_by_key("restore_state"),
+            subtext=self._get_string_by_key("restore_state_sub"),
+            default=True,
+            icon="msg_theme",
+            on_change=lambda v: self._refresh_ui()
+        ))
+
+        if not restore_mode:
+            force_enable = self.get_setting("force_enable_mode", False)
+            subtext_key = "force_enable_sub_on" if force_enable else "force_enable_sub_off"
+
+            settings.append(Switch(
+                key="force_enable_mode",
+                text=self._get_string_by_key("force_enable"),
+                subtext=self._get_string_by_key(subtext_key),
+                default=False,
+                icon="msg_secret",
+                on_change=lambda v: self._refresh_ui()
+            ))
+
+        return settings
+
+    def _refresh_ui(self):
+        run_on_ui_thread(lambda: self._refresh_ui_safe())
+
+    def _refresh_ui_safe(self):
+        try:
+            fragment = get_last_fragment()
+            if not fragment:
+                return
+            adapter = get_private_field(fragment, "adapter")
+            if adapter:
+                adapter.update(True)
+        except Exception:
+            pass
+
+    def _get_string_by_key(self, key):
+        lang = Locale.getDefault().getLanguage()
+        if lang not in self.STRINGS:
+            lang = "en"
+        return self.STRINGS[lang].get(key, key)
+
+    def on_send_message_hook(self, account, params) -> HookResult:
+        if not isinstance(params.message, str):
+            return HookResult()
+        msg = params.message.strip()
+
+        if msg == self.get_setting("trigger_command", ".sexport"):
+            if self.metadata_loading:
+                run_on_ui_thread(lambda: BulletinHelper.show_info(self._get_string_by_key("loading_meta")))
+                return HookResult(strategy=HookStrategy.CANCEL)
+
+            peer_id = getattr(params, "peer", 0)
+            run_on_queue(lambda: self._prepare_dump(peer_id))
+            return HookResult(strategy=HookStrategy.CANCEL)
+
+        return HookResult()
+
+    def _scan_all_installed_plugins(self):
+        if self.metadata_loading:
+            return
+        self.metadata_loading = True
+        try:
+            plugins_dir = get_plugins_dir()
+            plugins = {}
+
+            pc = PluginsController.getInstance() if PluginsController else None
+
+            # 1. Сначала опрашиваем PluginsController
+            if pc:
+                try:
+                    all_plugins_map = pc.getPlugins() if hasattr(pc, "getPlugins") else getattr(pc, "plugins", None)
+                    if all_plugins_map:
+                        for entry in all_plugins_map.entrySet():
+                            try:
+                                pid = str(entry.getKey())
+                                p_obj = entry.getValue()
+                                if not p_obj:
+                                    continue
+
+                                p_name = str(p_obj.getName()) if (hasattr(p_obj, "getName") and p_obj.getName()) else pid
+                                p_ver = str(p_obj.getVersion()) if (hasattr(p_obj, "getVersion") and p_obj.getVersion()) else "1.0"
+                                p_engine = str(p_obj.getEngine()) if (hasattr(p_obj, "getEngine") and p_obj.getEngine()) else ""
+                                is_on = bool(p_obj.isEnabled()) if hasattr(p_obj, "isEnabled") else True
+
+                                p_path = None
+                                try:
+                                    raw_p = pc.getPluginPath(pid)
+                                    if raw_p:
+                                        p_path = str(raw_p)
+                                except Exception:
+                                    pass
+
+                                if not p_path or not os.path.exists(p_path):
+                                    p_path = _find_plugin_path(plugins_dir, pid)
+
+                                is_elyx = (
+                                    "elyx" in p_engine.lower() or
+                                    (p_path and ("elyx" in p_path.lower() or p_path.endswith((".elyx", ".eaf")) or os.path.isdir(p_path)))
+                                )
+
+                                if p_path and os.path.exists(p_path):
+                                    plugins[pid] = {
+                                        "id": pid,
+                                        "name": p_name,
+                                        "version": p_ver,
+                                        "path": p_path,
+                                        "enabled": is_on,
+                                        "type": "elyx" if is_elyx else "python"
+                                    }
+                            except Exception:
+                                traceback.print_exc()
+                except Exception:
+                    traceback.print_exc()
+
+            # 2. Сканируем папку ElyxPlugins/ (распакованные плагины и архивы)
+            if plugins_dir and os.path.exists(plugins_dir):
+                elyx_dir = os.path.join(plugins_dir, "ElyxPlugins")
+                if os.path.isdir(elyx_dir):
+                    for d in os.listdir(elyx_dir):
+                        if d == "archives" or d.startswith("."):
+                            continue
+                        dpath = os.path.join(elyx_dir, d)
+                        if os.path.isdir(dpath):
+                            meta = _read_elyx_dir_metadata(dpath)
+                            pid = meta.get("__id__", d)
+                            if pid not in plugins:
+                                plugins[pid] = {
+                                    "id": pid,
+                                    "name": meta.get("__name__", pid),
+                                    "version": meta.get("__version__", "1.0"),
+                                    "path": dpath,
+                                    "enabled": self._is_plugin_enabled(pid),
+                                    "type": "elyx"
+                                }
+
+                    archives_dir = os.path.join(elyx_dir, "archives")
+                    if os.path.isdir(archives_dir):
+                        for af in os.listdir(archives_dir):
+                            if af.endswith(('.elyx', '.eaf')):
+                                apath = os.path.join(archives_dir, af)
+                                meta = _read_elyx_zip_metadata(apath)
+                                pid = meta.get("__id__", os.path.splitext(af)[0])
+                                if pid not in plugins:
+                                    plugins[pid] = {
+                                        "id": pid,
+                                        "name": meta.get("__name__", pid),
+                                        "version": meta.get("__version__", "1.0"),
+                                        "path": apath,
+                                        "enabled": self._is_plugin_enabled(pid),
+                                        "type": "elyx"
+                                    }
+
+                # 3. Сканируем файлы в корне plugins_dir (.py, .plugin, .elyx, .eaf)
+                exts = ('.py', '.plugin', '.elyx', '.eaf')
+                for fname in os.listdir(plugins_dir):
+                    if fname.startswith(".temp"):
+                        continue
+                    fpath = os.path.join(plugins_dir, fname)
+                    if not os.path.isfile(fpath) or not fname.endswith(exts):
+                        continue
+
+                    meta = self._read_plugin_metadata(fpath)
+                    pid = meta.get("__id__", os.path.splitext(fname)[0])
+                    if pid not in plugins:
+                        plugins[pid] = {
+                            "id": pid,
+                            "name": meta.get("__name__", pid),
+                            "version": meta.get("__version__", "1.0"),
+                            "path": fpath,
+                            "enabled": meta.get("enabled", True),
+                            "type": "elyx" if fname.endswith(('.elyx', '.eaf')) else "python"
+                        }
+
+                # 4. Сканируем подпапки в корне plugins_dir (распакованные плагины)
+                for d in os.listdir(plugins_dir):
+                    if d in ("ElyxPlugins", "datastores", "__pycache__") or d.startswith((".", "temp")):
+                        continue
+                    dpath = os.path.join(plugins_dir, d)
+                    if os.path.isdir(dpath):
+                        has_ref = (
+                            os.path.exists(os.path.join(dpath, "refmap.yml")) or
+                            os.path.exists(os.path.join(dpath, "metainfo.yml")) or
+                            os.path.exists(os.path.join(dpath, "meta.yml")) or
+                            os.path.exists(os.path.join(dpath, "main.py"))
+                        )
+                        if has_ref:
+                            meta = _read_elyx_dir_metadata(dpath)
+                            pid = meta.get("__id__", d)
+                            if pid not in plugins:
+                                plugins[pid] = {
+                                    "id": pid,
+                                    "name": meta.get("__name__", pid),
+                                    "version": meta.get("__version__", "1.0"),
+                                    "path": dpath,
+                                    "enabled": self._is_plugin_enabled(pid),
+                                    "type": "elyx"
+                                }
+
+            self.installed_plugins_cache = plugins
+        except Exception:
+            traceback.print_exc()
+        finally:
+            self.metadata_loading = False
+
+    def _read_plugin_metadata(self, filepath):
+        metadata = {}
+        try:
+            fname = os.path.basename(filepath)
+            base_id = os.path.splitext(fname)[0]
+
+            if os.path.isdir(filepath):
+                metadata = _read_elyx_dir_metadata(filepath)
+            elif fname.endswith(('.elyx', '.eaf')):
+                metadata = _read_elyx_zip_metadata(filepath)
+            else:
+                with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                    content = f.read(1024 * 16)
+
+                try:
+                    tree = ast.parse(content)
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.Assign):
+                            for target in node.targets:
+                                if isinstance(target, ast.Name) and target.id in ['__id__', '__name__', '__version__', '__icon__']:
+                                    if isinstance(node.value, (ast.Constant, ast.Str)):
+                                        metadata[target.id] = (
+                                            node.value.value if isinstance(node.value, ast.Constant) else node.value.s
+                                        )
+                except Exception:
+                    pass
+
+                if not metadata:
+                    patterns = {
+                        '__id__': r'^__id__\s*=\s*[\'"]([^\'"]+)[\'"]',
+                        '__name__': r'^__name__\s*=\s*[\'"]([^\'"]+)[\'"]',
+                        '__version__': r'^__version__\s*=\s*[\'"]([^\'"]+)[\'"]',
+                        '__icon__': r'^__icon__\s*=\s*[\'"]([^\'"]+)[\'"]'
+                    }
+                    for key, pattern in patterns.items():
+                        m = re.search(pattern, content, re.MULTILINE)
+                        if m:
+                            metadata[key] = m.group(1)
+
+            pid = metadata.get('__id__', base_id)
+            metadata['__id__'] = pid
+            metadata['enabled'] = self._is_plugin_enabled(pid)
+            return metadata
+        except Exception:
+            return metadata
+
+    def _manual_dump(self, v):
+        try:
+            frag = get_last_fragment()
+            pid = 0
+            if frag:
+                try:
+                    if hasattr(frag, "getDialogId"):
+                        pid = frag.getDialogId()
+                except Exception:
+                    pass
+            if not pid:
+                try:
+                    pid = UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId()
+                except Exception:
+                    pid = 0
+
+            run_on_queue(lambda: self._prepare_dump(pid))
+        except Exception as e:
+            traceback.print_exc()
+            run_on_ui_thread(lambda: BulletinHelper.show_error(f"Error: {e}"))
+
+    def _prepare_dump(self, peer_id):
+        try:
+            self._scan_all_installed_plugins()
+            if not self.installed_plugins_cache:
+                run_on_ui_thread(lambda: BulletinHelper.show_error(self._get_string_by_key("error_empty")))
+                return
+
+            run_on_ui_thread(lambda: self._show_export_import_sheet(peer_id, self.installed_plugins_cache, True))
+        except Exception as e:
+            traceback.print_exc()
+            run_on_ui_thread(lambda: BulletinHelper.show_error(f"Prepare error: {e}"))
+
+    def open_import_ui(self, filepath):
+        try:
+            with open(filepath, "rb") as f:
+                content = f.read()
+            data = json.loads(self.decode_and_decompress(content))
+
+            plugins_map = {}
+            if "file_content" in data:
+                meta = data.get("plugin_meta", {})
+                pid = meta.get("id", "unknown")
+                plugins_map[pid] = data
+            else:
+                plugins_map = data
+
+            run_on_ui_thread(lambda: self._show_export_import_sheet(None, plugins_map, False, plugins_map))
+        except Exception as e:
+            traceback.print_exc()
+            run_on_ui_thread(lambda: BulletinHelper.show_error(f"Error opening import: {e}"))
+
+    def _show_export_import_sheet(self, peer_id, plugins_data, is_export_mode, parsed_import_data=None):
+        try:
+            frag = get_last_fragment()
+            if not frag or not frag.getParentActivity():
+                run_on_ui_thread(lambda: BulletinHelper.show_error("No active screen"))
+                return
+
+            self.dex.load()
+            if not self.dex.loaded:
+                run_on_ui_thread(lambda: BulletinHelper.show_error(self._get_string_by_key("restart_needed")))
+                return
+
+            items = []
+            if is_export_mode:
+                for pid, pinfo in plugins_data.items():
+                    p_name = pinfo.get("name", pid)
+                    p_ver = str(pinfo.get("version", "1.0"))
+                    status_txt = f"v{p_ver}" if not p_ver.startswith("v") else p_ver
+                    items.append({
+                        "id": pid,
+                        "name": str(p_name),
+                        "subtext": status_txt
+                    })
+            else:
+                for pid, pdata in plugins_data.items():
+                    if not pdata or not isinstance(pdata, dict):
+                        continue
+                    meta = pdata.get("plugin_meta") or {}
+                    p_name = meta.get("name", pid) if isinstance(meta, dict) else pid
+                    p_ver = str(meta.get("version", "1.0")) if isinstance(meta, dict) else "1.0"
+                    status_txt = f"v{p_ver}" if not p_ver.startswith("v") else p_ver
+                    items.append({
+                        "id": str(pid),
+                        "name": str(p_name),
+                        "subtext": status_txt
+                    })
+
+            lang = Locale.getDefault().getLanguage()
+            string_dict = self.STRINGS.get(lang, self.STRINGS["en"])
+
+            items_json_str = json.dumps(items, ensure_ascii=False)
+            strings_json_str = json.dumps(string_dict, ensure_ascii=False)
+
+            plugin_ref = self
+
+            def on_result(result_str):
+                try:
+                    res = json.loads(str(result_str))
+                    sel_list = res.get("selected", [])
+                    if not sel_list:
+                        return
+                    inc_settings = bool(res.get("includeSettings", True))
+                    inc_data = bool(res.get("includeData", True))
+
+                    if is_export_mode:
+                        target_peer = peer_id
+                        if not target_peer:
+                            try:
+                                target_peer = UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId()
+                            except Exception:
+                                target_peer = 0
+                        run_on_queue(lambda: plugin_ref._process_export(target_peer, sel_list, inc_settings, inc_data))
+                    else:
+                        run_on_queue(lambda: plugin_ref._process_import(parsed_import_data, sel_list, inc_settings, inc_data))
+                except Exception as ex:
+                    traceback.print_exc()
+                    run_on_ui_thread(lambda: BulletinHelper.show_error(f"Callback error: {ex}"))
+
+            self.dex.call(
+                "pyShowSheet",
+                frag,
+                bool(is_export_mode),
+                items_json_str,
+                strings_json_str,
+                Callback(on_result)
+            )
+
+        except Exception as e:
+            traceback.print_exc()
+            run_on_ui_thread(lambda: BulletinHelper.show_error(f"UI error: {e}"))
+
+    def _get_settings_native(self, pid):
+        if not engine_settings:
+            return {}
+        try:
+            return engine_settings.get_all_settings(pid) or {}
+        except Exception:
+            return {}
+
+    def _set_setting_native(self, pid, key, value):
+        if not engine_settings:
+            return
+        try:
+            engine_settings.set_setting(pid, key, value)
+        except Exception:
+            pass
+
+    def _clear_settings_native(self, pid):
+        if not engine_settings:
+            return
+        try:
+            if hasattr(engine_settings, "clear_settings"):
+                engine_settings.clear_settings(pid)
+        except Exception:
+            pass
+
+    def _dump_plugin_data(self, pid):
+        data = {
+            "datastores": {},
+            "files": {},
+            "prefs": {}
+        }
+        try:
+            ctx = ApplicationLoader.applicationContext
+            files_dir = str(ApplicationLoader.getFilesDirFixed().getAbsolutePath())
+
+            # 1. Datastores
+            ds_dir = os.path.join(files_dir, "datastores")
+            if os.path.exists(ds_dir):
+                for f in os.listdir(ds_dir):
+                    if f.startswith(f"{pid}_") or f == f"{pid}.json":
+                        p = os.path.join(ds_dir, f)
+                        try:
+                            with open(p, "r", encoding="utf-8", errors="ignore") as jf:
+                                data["datastores"][f] = json.load(jf)
+                        except Exception:
+                            pass
+
+            # 2. Files in filesDir (music_stats, databases, json files)
+            cands = []
+            if os.path.exists(files_dir):
+                for f in os.listdir(files_dir):
+                    if f.startswith(f"{pid}_") or f == f"{pid}.json" or f == f"{pid}.db":
+                        cands.append(f)
+                    elif pid in ("music_stats", "max_music_stats") and (
+                        f == "music_stats_data.json" or
+                        f.startswith("music_stats_data_acc_") or
+                        f == "ym_synced_ids.json"
+                    ):
+                        cands.append(f)
+
+            for cand in cands:
+                p = os.path.join(files_dir, cand)
+                try:
+                    if os.path.isfile(p):
+                        with open(p, "rb") as bf:
+                            raw = bf.read()
+                        data["files"][cand] = base64.b64encode(zlib.compress(raw, 9)).decode('utf-8')
+                except Exception:
+                    pass
+
+            # 3. SharedPreferences
+            pref_names = [pid, f"{pid}_prefs", f"plugin_{pid}"]
+            if pid in ("music_stats", "max_music_stats"):
+                pref_names.append("music_stats_prefs")
+
+            for pname in pref_names:
+                try:
+                    sp = ctx.getSharedPreferences(pname, 0)
+                    all_entries = sp.getAll()
+                    if all_entries and all_entries.size() > 0:
+                        pref_map = {}
+                        for entry in all_entries.entrySet():
+                            k = str(entry.getKey())
+                            v = entry.getValue()
+                            if v is not None:
+                                pref_map[k] = v
+                        data["prefs"][pname] = pref_map
+                except Exception:
+                    pass
+
+        except Exception:
+            pass
+
+        return data if (data["datastores"] or data["files"] or data["prefs"]) else None
+
+    def _restore_plugin_data(self, pid, data):
+        if not data or not isinstance(data, dict):
+            return
+        try:
+            ctx = ApplicationLoader.applicationContext
+            files_dir = str(ApplicationLoader.getFilesDirFixed().getAbsolutePath())
+
+            # 1. Restore Datastores
+            datastores = data.get("datastores", {})
+            if datastores:
+                ds_dir = os.path.join(files_dir, "datastores")
+                os.makedirs(ds_dir, exist_ok=True)
+                for fname, content in datastores.items():
+                    try:
+                        p = _safe_join(ds_dir, fname)
+                        if not p:
+                            continue
+                        with open(p, "w", encoding="utf-8") as jf:
+                            json.dump(content, jf, ensure_ascii=False)
+                    except Exception:
+                        pass
+
+            # 2. Restore Files
+            files = data.get("files", {})
+            if files:
+                for fname, enc in files.items():
+                    try:
+                        p = _safe_join(files_dir, fname)
+                        if not p:
+                            continue
+                        raw = zlib.decompress(base64.b64decode(enc))
+                        with open(p, "wb") as bf:
+                            bf.write(raw)
+                    except Exception:
+                        pass
+
+            # 3. Restore SharedPreferences
+            prefs = data.get("prefs", {})
+            if prefs:
+                for pname, entries in prefs.items():
+                    try:
+                        safe_pname = os.path.basename(str(pname or "").replace("\\", "/"))
+                        if not safe_pname or ".." in safe_pname:
+                            continue
+                        sp = ctx.getSharedPreferences(safe_pname, 0)
+                        existing_all = sp.getAll()
+                        editor = sp.edit()
+                        for k, v in entries.items():
+                            if isinstance(v, bool):
+                                editor.putBoolean(k, v)
+                            elif isinstance(v, int):
+                                cur_v = existing_all.get(k) if existing_all is not None else None
+                                if cur_v is not None and "Long" in type(cur_v).__name__:
+                                    editor.putLong(k, int(v))
+                                elif -2147483648 <= int(v) <= 2147483647:
+                                    editor.putInt(k, int(v))
+                                else:
+                                    editor.putLong(k, int(v))
+                            elif isinstance(v, float):
+                                editor.putFloat(k, float(v))
+                            elif isinstance(v, str):
+                                editor.putString(k, v)
+                        editor.apply()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _dump_single_plugin_by_info(self, pinfo, include_settings, include_data):
+        try:
+            pid = pinfo["id"]
+            path = pinfo["path"]
+            p_type = pinfo.get("type", "python")
+
+            if os.path.isdir(path):
+                # Распакованная папка elyx плагина — пакуем в zip архив в память
+                raw_content = _zip_folder_to_bytes(path)
+                fname = f"{pid}.elyx"
+            else:
+                with open(path, "rb") as f:
+                    raw_content = f.read()
+                fname = os.path.basename(path)
+
+            file_content_enc = base64.b64encode(zlib.compress(raw_content, level=9)).decode('utf-8')
+            enabled_state = self._is_plugin_enabled(pid)
+
+            settings = None
+            if include_settings:
+                settings = self._get_settings_native(pid)
+
+            plugin_data = None
+            if include_data:
+                plugin_data = self._dump_plugin_data(pid)
+
+            return {
+                "file_name": fname,
+                "file_content": file_content_enc,
+                "settings": settings,
+                "plugin_data": plugin_data,
+                "plugin_meta": {
+                    "id": pid,
+                    "name": pinfo.get("name", pid),
+                    "version": pinfo.get("version", "1.0"),
+                    "icon": "",
+                    "enabled": enabled_state,
+                    "type": p_type
+                }
+            }
+        except Exception:
+            traceback.print_exc()
+            return None
+
+    def _process_export(self, peer_id, selected_ids, include_settings, include_data):
+        plugins_dir = get_plugins_dir()
+        msg = self._get_string_by_key("export_progress").format(len(selected_ids))
+        run_on_ui_thread(lambda: BulletinHelper.show_info(msg))
+
+        master_data = {}
+        for pid in selected_ids:
+            pinfo = self.installed_plugins_cache.get(pid)
+            if not pinfo:
+                continue
+            dump = self._dump_single_plugin_by_info(pinfo, include_settings, include_data)
+            if dump:
+                master_data[pid] = dump
+
+        if not master_data:
+            run_on_ui_thread(lambda: BulletinHelper.show_error(self._get_string_by_key("error_empty")))
+            return
+
+        try:
+            json_str = json.dumps(master_data)
+            final_blob = base64.b64encode(zlib.compress(json_str.encode('utf-8'), level=9)).decode('utf-8')
+            export_name = "plugins-export.cactusexport"
+            export_path = os.path.join(plugins_dir, export_name)
+            with open(export_path, "wb") as f:
+                f.write(final_blob.encode('utf-8'))
+
+            if not peer_id:
+                try:
+                    peer_id = UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId()
+                except Exception:
+                    peer_id = 0
+
+            send_document(peer_id, export_path, caption=self._get_string_by_key("export_done"))
+            time.sleep(1)
+            try:
+                os.remove(export_path)
+            except Exception:
+                pass
+        except Exception as e:
+            traceback.print_exc()
+            run_on_ui_thread(lambda: BulletinHelper.show_error(self._get_string_by_key("export_error").format(e)))
+
+    def _process_import(self, all_data, selected_ids, with_settings, with_data):
+        count = 0
+        plugins_dir = get_plugins_dir()
+
+        restore_state = self.get_setting("restore_state_mode", True)
+        force_enable = self.get_setting("force_enable_mode", False)
+
+        try:
+            pc = PluginsController.getInstance() if PluginsController else None
+
+            for pid in selected_ids:
+                if pid not in all_data:
+                    continue
+                pdata = all_data[pid]
+                if not pdata or not isinstance(pdata, dict):
+                    continue
+
+                try:
+                    enc_content = pdata.get("file_content")
+                    if not enc_content:
+                        continue
+
+                    code = self.decode_and_decompress(enc_content)
+                    raw_filename = pdata.get("file_name")
+
+                    meta = pdata.get("plugin_meta") or {}
+                    is_elyx = (meta.get("type") == "elyx" if isinstance(meta, dict) else False) or (raw_filename and raw_filename.endswith(('.elyx', '.eaf')))
+
+                    if raw_filename:
+                        target_filename = os.path.basename(str(raw_filename).replace("\\", "/"))
+                    elif is_elyx:
+                        target_filename = f"{pid}.elyx"
+                    else:
+                        target_filename = f"{pid}.plugin" if b"__DEX_BEGIN__" in code else f"{pid}.py"
+
+                    target_path = _safe_join(plugins_dir, target_filename)
+                    if not target_path:
+                        continue
+                    with open(target_path, "wb") as f:
+                        f.write(code)
+
+                    # Для elyx плагина также распаковываем в ElyxPlugins/{pid}
+                    if is_elyx:
+                        try:
+                            safe_pid = re.sub(r'[^A-Za-z0-9_.-]', '_', str(pid))
+                            elyx_dest = _safe_join(os.path.join(plugins_dir, "ElyxPlugins"), safe_pid)
+                            if elyx_dest:
+                                os.makedirs(elyx_dest, exist_ok=True)
+                                with zipfile.ZipFile(io.BytesIO(code), "r") as zf:
+                                    _safe_extract_zip(zf, elyx_dest)
+                        except Exception:
+                            pass
+
+                    target_state = meta.get("enabled", True) if (isinstance(meta, dict) and restore_state) else force_enable
+
+                    # 1. Restore settings
+                    if with_settings and engine_settings:
+                        self._clear_settings_native(pid)
+                        settings = pdata.get("settings", {})
+                        if isinstance(settings, dict):
+                            for k, v in settings.items():
+                                self._set_setting_native(pid, k, v)
+
+                    # 2. Restore plugin data
+                    if with_data:
+                        if "data" in pdata and pdata["data"]:
+                            self._restore_plugin_data(pid, {"datastores": {f"{pid}_db.json": pdata["data"]}})
+                        if "plugin_data" in pdata and pdata["plugin_data"]:
+                            self._restore_plugin_data(pid, pdata["plugin_data"])
+
+                    # 3. Native load engine invocation
+                    if pc:
+                        file_obj = FileClass(target_path)
+                        engine = None
+                        try:
+                            engine = PluginsController.getPluginEngine(file_obj)
+                        except Exception:
+                            pass
+                        if not engine and hasattr(pc, 'engines'):
+                            engine = pc.engines.get("elyx" if is_elyx else "python")
+
+                        existing = None
+                        try:
+                            if hasattr(pc, 'getPlugins'):
+                                existing = pc.getPlugins().get(pid)
+                            elif hasattr(pc, 'plugins'):
+                                existing = pc.plugins.get(pid)
+                        except Exception:
+                            pass
+
+                        self._invoke_native_load(engine, target_path, existing)
+                        self._set_plugin_enabled(pid, target_state)
+
+                    count += 1
+                except Exception:
+                    traceback.print_exc()
+
+            if count > 0:
+                run_on_ui_thread(lambda: NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.pluginsUpdated))
+                msg = self._get_string_by_key("import_done").format(count)
+                run_on_ui_thread(lambda: BulletinHelper.show_success(msg))
+            else:
+                run_on_ui_thread(lambda: BulletinHelper.show_error(self._get_string_by_key("not_imported")))
+
+        except Exception as e:
+            traceback.print_exc()
+            run_on_ui_thread(lambda: BulletinHelper.show_error(self._get_string_by_key("import_error").format(e)))
+
+    def _invoke_native_load(self, engine, path, existing_plugin):
+        if not engine:
+            return
+        try:
+            for m in engine.getClass().getDeclaredMethods():
+                if m.getName() == "loadPluginFromFile" and len(m.getParameterTypes()) == 4:
+                    m.setAccessible(True)
+                    m.invoke(engine, path, existing_plugin, None, None)
+                    return
+        except Exception:
+            pass
+
+    def _set_plugin_enabled(self, pid, state):
+        if PluginsController:
+            try:
+                pc = PluginsController.getInstance()
+                for m in pc.getClass().getDeclaredMethods():
+                    if m.getName() == "setPluginEnabled":
+                        m.setAccessible(True)
+                        m.invoke(pc, pid, jclass("java.lang.Boolean")(state), None)
+                        return
+            except Exception:
+                pass
+        try:
+            ctx = ApplicationLoader.applicationContext
+            prefs = ctx.getSharedPreferences("plugin_settings", 0)
+            editor = prefs.edit()
+            editor.putBoolean(f"plugin_enabled_{pid}", bool(state))
+            editor.apply()
+        except Exception:
+            pass
+
+    def _is_plugin_enabled(self, pid):
+        try:
+            ctx = ApplicationLoader.applicationContext
+            prefs = ctx.getSharedPreferences("plugin_settings", 0)
+            key = f"plugin_enabled_{pid}"
+            if prefs.contains(key):
+                return prefs.getBoolean(key, True)
+            legacy = ctx.getSharedPreferences("plugins", 0)
+            if legacy.contains(pid):
+                return legacy.getBoolean(pid, True)
+        except Exception:
+            pass
+        return True
+
+    def compress_and_encode(self, data):
+        if not data:
+            return ""
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        return base64.b64encode(zlib.compress(data, level=9)).decode('utf-8')
+
+    def decode_and_decompress(self, data):
+        if not data:
+            return b""
+        return zlib.decompress(base64.b64decode(data))
+
+
+# __DEX_BEGIN__
+# PLACEHOLDER
+# __DEX_END__
