@@ -45,8 +45,8 @@ __description__ = (
     "AFTER INSTALLATION, BE SURE TO RESTART EXTERAGRAM☝️☝️☝️"
 )
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "3.0.0"
-__icon__ = "exteraPlugins/1"
+__version__ = "3.1.2"
+__icon__ = "MaxExteraPluginsStickers/38"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.10.6"
 
