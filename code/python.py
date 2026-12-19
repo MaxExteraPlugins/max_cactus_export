@@ -45,7 +45,7 @@ __description__ = (
     "AFTER INSTALLATION, BE SURE TO RESTART EXTERAGRAM☝️☝️☝️"
 )
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "3.1.2"
+__version__ = "3.1.4"
 __icon__ = "MaxExteraPluginsStickers/38"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.10.6"
@@ -500,7 +500,7 @@ class MaxCactusExport(BasePlugin):
         self._unhooks = []
 
     def on_plugin_load(self):
-        self.dex.load()
+        self._init_stop = threading.Event()
         self.add_on_send_message_hook()
         self.add_menu_item(
             MenuItemData(
@@ -512,17 +512,41 @@ class MaxCactusExport(BasePlugin):
             )
         )
 
-        self._install_open_hook()
-        threading.Thread(target=self._scan_all_installed_plugins, daemon=True).start()
+        def _deferred_init():
+            try:
+                if self._init_stop.is_set():
+                    return
+                self.dex.load()
+                if self._init_stop.is_set():
+                    return
+                self._install_open_hook()
+                if self._init_stop.wait(10.0):
+                    return
+                self._scan_all_installed_plugins()
+            except Exception:
+                traceback.print_exc()
+
+        threading.Thread(target=_deferred_init, name="MCE-init", daemon=True).start()
 
     def _install_open_hook(self):
         try:
             from java.lang import Class
-            AU_cls = find_class("org.telegram.messenger.AndroidUtilities")
-            if not AU_cls:
-                AU_cls = Class.forName("org.telegram.messenger.AndroidUtilities")
+            AU_cls = None
+            try:
+                raw_au = find_class("org.telegram.messenger.AndroidUtilities")
+                if raw_au is not None:
+                    AU_cls = raw_au if hasattr(raw_au, "getDeclaredMethods") else (raw_au.getClass() if hasattr(raw_au, "getClass") else None)
+            except Exception:
+                AU_cls = None
+            if AU_cls is None:
+                try:
+                    from org.telegram.messenger import ApplicationLoader
+                    cl = ApplicationLoader.applicationContext.getClassLoader()
+                    AU_cls = Class.forName("org.telegram.messenger.AndroidUtilities", False, cl)
+                except Exception:
+                    AU_cls = None
 
-            if AU_cls:
+            if AU_cls and hasattr(AU_cls, "getDeclaredMethods"):
                 for m in AU_cls.getDeclaredMethods():
                     if str(m.getName()) == "openForView":
                         m.setAccessible(True)
@@ -687,7 +711,9 @@ class MaxCactusExport(BasePlugin):
                 try:
                     all_plugins_map = pc.getPlugins() if hasattr(pc, "getPlugins") else getattr(pc, "plugins", None)
                     if all_plugins_map:
-                        for entry in all_plugins_map.entrySet():
+                        it = all_plugins_map.entrySet().iterator()
+                        while it.hasNext():
+                            entry = it.next()
                             try:
                                 pid = str(entry.getKey())
                                 p_obj = entry.getValue()
@@ -1079,7 +1105,9 @@ class MaxCactusExport(BasePlugin):
                     all_entries = sp.getAll()
                     if all_entries and all_entries.size() > 0:
                         pref_map = {}
-                        for entry in all_entries.entrySet():
+                        it = all_entries.entrySet().iterator()
+                        while it.hasNext():
+                            entry = it.next()
                             k = str(entry.getKey())
                             v = entry.getValue()
                             if v is not None:
